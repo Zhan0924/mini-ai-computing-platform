@@ -191,6 +191,7 @@ func newAPIHandler(store apiStore) http.Handler {
 		r.fail(http.StatusNotFound, "NOT_FOUND", "Endpoint not found")
 	})
 
+	origins := http.NewCrossOriginProtection()
 	instance, _ := os.Hostname()
 	pid := os.Getpid()
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
@@ -200,7 +201,12 @@ func newAPIHandler(store apiStore) http.Handler {
 		r := &apiRequest{ResponseWriter: w, requestID: uuid.NewString(), action: "unknown", status: http.StatusOK}
 		w.Header().Set("X-Request-ID", r.requestID)
 		w.Header().Set("Cache-Control", "no-store")
-		mux.ServeHTTP(r, req.WithContext(ctx))
+		if err := origins.Check(req); err != nil {
+			r.action = "cross_origin_denied"
+			http.Error(r, err.Error(), http.StatusForbidden)
+		} else {
+			mux.ServeHTTP(r, req.WithContext(ctx))
+		}
 		slog.Info("api request", "instance", instance, "pid", pid, "requestId", r.requestID, "method", req.Method,
 			"action", r.action, "taskId", r.taskID, "operationId", r.operationID, "status", r.status, "duration", time.Since(started))
 	})

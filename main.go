@@ -107,7 +107,7 @@ func (s Store) serve(ctx context.Context, mode string) error {
 	if mode == "worker" {
 		go func() { workDone <- s.work(ctx, &ready) }()
 	} else {
-		mux.Handle("/api/", http.NewCrossOriginProtection().Handler(s.handler()))
+		mux.Handle("/api/", s.handler())
 		mux.Handle("/", frontend())
 		if _, err := s.capacity(ctx); err != nil {
 			return err

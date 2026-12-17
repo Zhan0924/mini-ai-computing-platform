@@ -65,6 +65,36 @@ func checkAPIError(t *testing.T, rec *httptest.ResponseRecorder, status int, cod
 	return got
 }
 
+func TestHTTPCrossOriginDeniedBeforeDispatch(t *testing.T) {
+	h := newAPIHandler(apiTestStore{maxGPUs: 4})
+	for _, site := range []string{"cross-site", ""} {
+		req := apiTestPost("/tasks", `{"name":"cross","gpus":1}`)
+		req.Header.Set("Origin", "https://other.invalid")
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || rec.Header().Get("X-Request-ID") == "" {
+			t.Fatalf("site=%q: expected correlated 403, got %d %v", site, rec.Code, rec.Header())
+		}
+	}
+}
+
+func TestHTTPSameOriginReachesValidation(t *testing.T) {
+	h := newAPIHandler(apiTestStore{})
+	for _, site := range []string{"same-origin", ""} {
+		req := apiTestPost("/tasks", `{"name":"local","gpus":0}`)
+		req.Header.Set("Origin", "http://"+req.Host)
+		if site != "" {
+			req.Header.Set("Sec-Fetch-Site", site)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		checkAPIError(t, rec, http.StatusBadRequest, "INVALID_TASK")
+	}
+}
+
 func TestHTTPCommandValidation(t *testing.T) {
 	h := newAPIHandler(apiTestStore{maxGPUs: 4})
 	for _, tc := range []struct {
