@@ -73,6 +73,8 @@ curl -i "$base/tasks" -H 'Content-Type: application/json' \
 
 ## 开发与验证
 
+[正式验收报告](docs/acceptance-report.md) · [80 项集成测试用例](docs/integration-tests.md) · [首次测试与问题分析](docs/integration-report.md)
+
 本地建议 Go 1.25+、Node 24、npm。开发服务以 `DATABASE_URL` 指向各自权限的 PostgreSQL，依次启动 `go run . migrate`、`go run . worker`、`go run . api`。API 默认 8080，Worker 健康端口 8081；`HTTP_ADDR` 可覆盖。开发构建从 `web/dist` 提供页面，或在 `web/` 运行 `npm run dev`。生产构建使用 `go build -tags release -o platform .`。
 
 ```sh
