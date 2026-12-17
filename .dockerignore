@@ -1,0 +1,11 @@
+**
+!go.mod
+!go.sum
+!*.go
+!internal/**
+!migrations/**
+!web/**
+web/node_modules
+web/dist
+**/.env*
+**/*_test.go
