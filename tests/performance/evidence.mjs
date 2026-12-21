@@ -3,6 +3,10 @@ import { createReadStream } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { percentiles } from './client.mjs';
 
+const workerBatchLimit = 8;
+const nsPerMs = 1_000_000;
+const durationUnitNs = { h: 3600e9, m: 60e9, s: 1e9, ms: nsPerMs, 'µs': 1000, 'μs': 1000, ns: 1 };
+
 const sampleQuery = `WITH task_counts AS (
   SELECT count(*) AS tasks, count(*) FILTER (WHERE status = 'RUNNING') AS running,
     count(*) FILTER (WHERE status = 'QUEUED') AS queued,
@@ -23,6 +27,7 @@ const sampleQuery = `WITH task_counts AS (
   FROM pg_stat_activity WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
 )
 SELECT json_build_object('generation', generation, 'revision', revision::text, 'policy', policy,
+  'observedAtMicros', (extract(epoch FROM clock_timestamp()) * 1000000)::bigint::text,
   'tasks', t.tasks, 'active', t.running + t.queued, 'running', t.running, 'queued', t.queued,
   'completed', t.completed, 'canceled', t.canceled, 'timed', t.timed, 'badTimers', t.bad_timers,
   'operations', o.operations, 'pending', o.pending, 'rejected', o.rejected, 'oldestPendingAt', o.oldest,
@@ -45,11 +50,17 @@ SELECT json_build_object('generation', generation, 'revision', revision::text, '
   ) bad))
 FROM cluster CROSS JOIN task_counts t CROSS JOIN operation_counts o CROSS JOIN connections c WHERE id = 'local'`;
 
-const operationsQuery = `SELECT json_build_object('id', id, 'key', key, 'kind', kind, 'state', state,
+// The finalized tuple's xmin identifies the transaction that made its receipt visible.
+const operationsQuery = `SELECT json_build_object('id', id, 'key', key, 'kind', kind, 'state', state, 'seq', seq::text,
   'status', result -> 'statusCode', 'taskId', result #>> '{body,task,id}', 'taskStatus', result #>> '{body,task,status}',
   'revision', result #>> '{body,revision}', 'createdAt', created_at, 'resolvedAt', resolved_at,
-  'resolutionMs', (extract(epoch FROM resolved_at - created_at) * 1000)::double precision)
-FROM operations WHERE cluster_id = 'local' AND tenant_id = 'local' ORDER BY seq`;
+  'createdAtMicros', (extract(epoch FROM created_at) * 1000000)::bigint::text,
+  'resolutionMs', (extract(epoch FROM resolved_at - created_at) * 1000)::double precision,
+  'resolutionTx', xmin::text, 'sqlBatchId', first_value(id) OVER resolution_batch,
+  'sqlBatchSize', count(*) OVER resolution_batch, 'sqlBatchIndex', row_number() OVER resolution_batch)
+FROM operations WHERE cluster_id = 'local' AND tenant_id = 'local'
+WINDOW resolution_batch AS (PARTITION BY xmin::text ORDER BY seq ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING)
+ORDER BY seq`;
 
 export async function readDatabase(stack, cleanup = false) {
   return JSON.parse(await stack.sql(sampleQuery, cleanup));
@@ -62,7 +73,12 @@ export class Evidence {
     this.record = record;
     this.samples = [];
     this.receipts = new Map();
+    this.pausedBatches = [];
     this.offset = 0;
+  }
+
+  expectPausedBatch(operationIds, observedAtMicros) {
+    this.pausedBatches.push({ operationIds, observedAtMicros });
   }
 
   async sample(check = true) {
@@ -108,7 +124,8 @@ export class Evidence {
       assert.equal(receipt.state, 'APPLIED');
       assert(Number.isFinite(receipt.resolutionMs) && receipt.resolutionMs >= 0, `bad SQL resolution timing for ${receipt.id}`);
       assert(!this.receipts.has(receipt.id), `duplicate SQL operation ${receipt.id}`);
-      const row = this.record('receipts', { ...receipt, generation: database.generation, requestId: http.requestId, writePhase: http.phase });
+      const row = this.record('receipts', { ...receipt, generation: database.generation, policy: database.policy,
+        requestId: http.requestId, writePhase: http.phase });
       this.receipts.set(receipt.id, row);
       http.operationId = receipt.id;
       http.sqlMs = receipt.resolutionMs;
@@ -135,8 +152,9 @@ export class Evidence {
         assert(fields.requestId && !apiWrites.has(fields.requestId), 'duplicate or missing API log request ID');
         apiWrites.set(fields.requestId, fields);
       } else {
-        assert.match(fields.expired ?? '', /^\d+$/);
-        expired += Number(fields.expired);
+        assert.equal(fields.cluster, 'local');
+        // Expirations are per decision, including commandless commits, unlike shared batch timings.
+        expired += unsigned(fields.expired, 'expired');
         if (fields.operation) {
           assert(!commits.has(fields.operation), `duplicate Worker commit ${fields.operation}`);
           const worker = line.slice(0, line.indexOf('|')).trim().match(/(?:^|-)worker-(\d+)$/)?.[1];
@@ -149,48 +167,115 @@ export class Evidence {
     assert.equal(this.receipts.size, operations.length);
     assert.equal(apiWrites.size, operations.length, 'unpaired API POST logs');
     assert.equal(commits.size, operations.length, 'unpaired Worker commit logs');
+    const batches = new Map();
     for (const operation of operations) {
+      const { operationId } = operation;
+      const receipt = this.receipts.get(operationId);
       const api = apiWrites.get(operation.requestId);
-      const worker = commits.get(operation.operationId);
-      assert(api && worker, `missing API/Worker logs for ${operation.operationId}`);
-      assert.equal(api.operationId, operation.operationId);
+      const worker = commits.get(operationId);
+      assert(receipt && api && worker, `missing SQL/API/Worker evidence for ${operationId}`);
+      assert.equal(api.operationId, operationId);
       assert.equal(Number(api.status), operation.initialStatus);
       assert.equal(api.action, operation.kind);
       assert.equal(worker.action, operation.kind);
       assert.equal(worker.task, operation.taskId);
+      assert.equal(worker.policy, receipt.policy);
       assert.equal(worker.revision, operation.revision);
       assert.equal(Number(worker.result), operation.status);
-      operation.lockMs = durationMs(worker.lockWait);
-      operation.cycleMs = durationMs(worker.cycleTime);
-      operation.worker = worker.worker;
-      this.record('commits', { operationId: operation.operationId, writePhase: operation.phase,
-        worker: operation.worker, lockMs: operation.lockMs, cycleMs: operation.cycleMs,
-        placed: Number(worker.placed), expired: Number(worker.expired), revision: worker.revision });
+
+      const { batchId } = worker;
+      const batchSize = unsigned(worker.batchSize, `${operationId} batchSize`);
+      const batchIndex = unsigned(worker.batchIndex, `${operationId} batchIndex`);
+      const transaction = `${operationId} PostgreSQL transaction ${receipt.resolutionTx}`;
+      assert(batchSize >= 1 && batchSize <= workerBatchLimit, `${operationId} invalid batch size ${batchSize}`);
+      assert.equal(batchId, receipt.sqlBatchId, `${transaction} first operation`);
+      assert.equal(batchSize, receipt.sqlBatchSize, `${transaction} batch size`);
+      assert.equal(batchIndex, receipt.sqlBatchIndex, `${transaction} batch order`);
+
+      const queueWaitNs = durationNs(worker.queueWait);
+      const commandWaitNs = durationNs(worker.commandWait);
+      const lockNs = durationNs(worker.lockWait);
+      const cycleNs = durationNs(worker.cycleTime);
+      assert.equal(commandWaitNs, Math.round(receipt.resolutionMs * nsPerMs), `${operationId} commandWait differs from SQL`);
+      assert(queueWaitNs <= commandWaitNs, `${operationId} batch was claimed after command resolution`);
+      assert(lockNs <= cycleNs, `${batchId} lockWait exceeds cycleTime`);
+      // Wait durations share the SQL clock. Reconstruct the claim instant without
+      // truncating PostgreSQL timestamps to the millisecond precision of Date.
+      const claimedAtNs = BigInt(receipt.createdAtMicros) * 1000n + BigInt(queueWaitNs);
+      const batch = batches.get(batchId);
+      if (batch) {
+        assert.equal(batch.worker, worker.worker, `${batchId} multiple Worker instances`);
+        assert.equal(batch.lockNs, lockNs, `${batchId} inconsistent lockWait`);
+        assert.equal(batch.cycleNs, cycleNs, `${batchId} inconsistent cycleTime`);
+        assert.equal(batch.claimedAtNs, claimedAtNs, `${batchId} inconsistent queueWait claim time`);
+        batch.seen++;
+      } else {
+        batches.set(batchId, { batchSize, worker: worker.worker, lockNs, cycleNs, claimedAtNs, seen: 1 });
+      }
+
+      const candidates = unsigned(worker.candidates, `${operationId} candidates`);
+      const placed = unsigned(worker.placed, `${operationId} placed`);
+      assert(placed <= candidates, `${operationId} placed more tasks than Plan received`);
+      if (operation.expectedCandidates !== undefined) {
+        assert.equal(candidates, operation.expectedCandidates, `${operationId} unexpected Plan candidate count`);
+      }
+      const metrics = { lockMs: lockNs / nsPerMs, cycleMs: cycleNs / nsPerMs, worker: worker.worker,
+        batchId, batchSize, batchIndex, queueWaitMs: queueWaitNs / nsPerMs, commandWaitMs: commandWaitNs / nsPerMs, candidates };
+      Object.assign(operation, metrics);
+      this.record('commits', { operationId, writePhase: operation.phase, ...metrics,
+        placed, expired: Number(worker.expired), revision: worker.revision });
+    }
+    let multiCommandBatches = 0;
+    for (const [batchId, batch] of batches) {
+      assert.equal(batch.seen, batch.batchSize, `${batchId} missing Worker batch members`);
+      if (batch.batchSize > 1) multiCommandBatches++;
+    }
+    for (const { operationIds, observedAtMicros } of this.pausedBatches) {
+      const { batchId } = commits.get(operationIds[0]);
+      const batch = batches.get(batchId);
+      assert.equal(batch.batchSize, operationIds.length, 'visible paused backlog must be claimed in one batch');
+      assert(operationIds.every(id => commits.get(id)?.batchId === batchId), 'paused backlog split across Worker batches');
+      assert(batch.claimedAtNs >= BigInt(observedAtMicros) * 1000n, 'paused backlog queueWait ends before the pending SQL observation');
     }
     assert.equal(expired, expectedExpirations, 'Worker expiry logs disagree with verified timed tasks');
     assert.equal(errors.length, 0, `runtime logs reported errors; first: ${errors[0]}`);
-    return { matched: operations.length, expired, errors: errors.length, warnings: warnings.length, firstWarning: warnings[0] ?? null };
+    return { matched: operations.length, batches: batches.size, multiCommandBatches, expired,
+      errors: errors.length, warnings: warnings.length, firstWarning: warnings[0] ?? null };
   }
 }
 
-function durationMs(text) {
+function unsigned(text, field) {
+  assert.match(text ?? '', /^\d+$/, `missing or invalid ${field}`);
+  const value = Number(text);
+  assert(Number.isSafeInteger(value), `${field} exceeds integer precision`);
+  return value;
+}
+
+function durationNs(text) {
   // time.Duration may include several units, e.g. 1m2.5s, or be written as 0s.
-  const unit = { h: 3600_000, m: 60_000, s: 1000, ms: 1, 'µs': 0.001, 'μs': 0.001, ns: 0.000001 };
   assert.match(text ?? '', /^(?:\d+(?:\.\d+)?(?:ms|[µμ]s|ns|h|m|s))+$/);
   let total = 0;
-  for (const [, number, symbol] of text.matchAll(/(\d+(?:\.\d+)?)(ms|[µμ]s|ns|h|m|s)/g)) total += Number(number) * unit[symbol];
-  return total;
+  for (const [, number, symbol] of text.matchAll(/(\d+(?:\.\d+)?)(ms|[µμ]s|ns|h|m|s)/g)) total += Number(number) * durationUnitNs[symbol];
+  const ns = Math.round(total);
+  assert(Number.isSafeInteger(ns), `duration exceeds nanosecond precision: ${text}`);
+  return ns;
 }
 
 export function writeMetrics(operations) {
-  const time = (name, rows = operations) => percentiles(rows.map(row => row[name]));
+  const metric = (name, rows = operations) => percentiles(rows.map(row => row[name]));
+  // The first command owns batch observations, even if a reporting window splits the batch.
+  const batches = operations.filter(row => row.batchIndex === 1);
+  const batchSizeHistogram = {};
+  for (const { batchSize } of batches) batchSizeHistogram[batchSize] = (batchSizeHistogram[batchSize] ?? 0) + 1;
   return {
     count: operations.length, accepted202: operations.filter(row => row.initialStatus === 202).length,
     queued: operations.filter(row => row.taskStatus === 'QUEUED').length,
-    initialHttpMs: time('initialMs'), endToEndMs: time('ms'), sqlResolutionMs: time('sqlMs'),
-    workerLockMs: time('lockMs'), workerCycleMs: time('cycleMs'),
-    submitMs: time('ms', operations.filter(row => row.kind === 'submit')),
-    actionMs: time('ms', operations.filter(row => row.kind !== 'submit')),
+    initialHttpMs: metric('initialMs'), endToEndMs: metric('ms'), sqlResolutionMs: metric('sqlMs'),
+    workerLockMs: metric('lockMs', batches), workerCycleMs: metric('cycleMs', batches),
+    workerQueueWaitMs: metric('queueWaitMs'), workerCommandWaitMs: metric('commandWaitMs'), workerCandidates: metric('candidates'),
+    workerBatchCount: batches.length, workerBatchSize: metric('batchSize', batches), workerBatchSizeHistogram: batchSizeHistogram,
+    submitMs: metric('ms', operations.filter(row => row.kind === 'submit')),
+    actionMs: metric('ms', operations.filter(row => row.kind !== 'submit')),
     byWorker: Object.fromEntries(Object.entries(Object.groupBy(operations, row => row.worker)).map(([key, rows]) => [key, rows.length])),
   };
 }

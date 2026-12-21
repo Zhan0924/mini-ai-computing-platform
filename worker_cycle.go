@@ -19,8 +19,12 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
+// Do not wait to fill a batch: the first visible command can run immediately.
+const workerBatchLimit = 8
+
 type workerCommand struct {
 	id, tenant, kind string
+	created, picked  time.Time
 	name             string
 	gpus             int
 	duration         *int
@@ -40,7 +44,7 @@ func (s Store) runCycle(ctx context.Context) error {
 	return err
 }
 
-func (s Store) runWorkerCycle(ctx context.Context, recovering bool, lockTimeout time.Duration) (_ bool, cycleErr error) {
+func (s Store) runWorkerCycle(ctx context.Context, recovering bool, lockTimeout time.Duration) (bool, error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
 	if err != nil {
 		return false, err
@@ -66,68 +70,188 @@ func (s Store) runWorkerCycle(ctx context.Context, recovering bool, lockTimeout 
 		}
 	}
 
-	var cmd workerCommand
-	var version int
-	var payload []byte
-	err = tx.QueryRow(ctx, `SELECT id::text, tenant_id, kind, payload_version, payload
-		FROM operations WHERE cluster_id=$1 AND state='PENDING' ORDER BY seq LIMIT 1`, s.Cluster).
-		Scan(&cmd.id, &cmd.tenant, &cmd.kind, &version, &payload)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-		return false, err
-	}
-	if cmd.id != "" {
-		defer func() {
-			if cycleErr != nil {
-				cycleErr = fmt.Errorf("cluster %q operation %s (%s): %w", s.Cluster, cmd.id, cmd.kind, cycleErr)
-			}
-		}()
-		if err := cmd.decode(version, payload); err != nil {
-			return false, err
-		}
-	}
-
-	// A separate statement after acquiring the lock is essential: using
-	// transaction_timestamp() would include time spent waiting for that lock.
-	var now time.Time
-	if err := tx.QueryRow(ctx, `SELECT clock_timestamp()`).Scan(&now); err != nil {
-		return false, err
-	}
-	expired, err := s.expireWorkerTasks(ctx, tx, now)
+	commands, err := s.pendingCommands(ctx, tx)
 	if err != nil {
 		return false, err
 	}
-
-	var outcome workerOutcome
-	if cmd.id != "" {
-		outcome, err = s.applyWorkerCommand(ctx, tx, cmd, now, &policy)
+	// Even an empty scan must expire overdue tasks and recover queued work.
+	var steps [workerBatchLimit]workerStep
+	var writes pgx.Batch
+	initialRevision := revision
+	for i := range max(1, len(commands)) {
+		var cmd workerCommand
+		if len(commands) != 0 {
+			cmd = commands[i]
+		}
+		step, err := s.decide(ctx, tx, cmd, &policy, revision, &writes)
 		if err != nil {
-			return false, err
+			return false, s.commandError(cmd, err)
 		}
+		steps[i] = step
+		revision = step.revision
 	}
-	placed, err := s.placeWorkerTasks(ctx, tx, policy, now)
-	if err != nil {
-		return false, err
+	if revision != initialRevision {
+		writes.Queue(`UPDATE cluster SET revision=$2, policy=$3 WHERE id=$1`, s.Cluster, revision, policy)
 	}
-	if expired != 0 || placed != 0 || outcome.changed {
-		if err := tx.QueryRow(ctx, `UPDATE cluster SET revision=revision+1, policy=$2 WHERE id=$1 RETURNING revision`,
-			s.Cluster, policy).Scan(&revision); err != nil {
-			return false, err
-		}
-	}
-	if cmd.id != "" {
-		if err := s.finalizeWorkerCommand(ctx, tx, cmd, outcome, policy, revision, now); err != nil {
-			return false, err
+	if writes.Len() > 0 {
+		if err := s.flushWorkerWrites(ctx, tx, &writes, commands); err != nil {
+			return false, s.batchError("publish", commands, err)
 		}
 	}
 	if err := tx.Commit(ctx); err != nil {
-		return false, err
+		return false, s.batchError("commit", commands, err)
 	}
-	if cmd.id != "" || expired != 0 || placed != 0 || recovering {
-		slog.Info("worker cycle committed", "cluster", s.Cluster, "operation", cmd.id, "action", cmd.kind,
-			"task", outcome.taskID, "result", outcome.statusCode, "policy", policy, "revision", revision,
-			"lockWait", lockWait, "cycleTime", time.Since(lockStarted), "expired", expired, "placed", placed)
+	elapsed := time.Since(lockStarted)
+	if len(commands) == 0 {
+		step := steps[0]
+		if recovering || step.expired != 0 || step.placed != 0 {
+			step.log(s.Cluster, policy, workerCommand{}, "", 0, 0, lockWait, elapsed)
+		}
+	} else {
+		for i, cmd := range commands {
+			steps[i].log(s.Cluster, policy, cmd, commands[0].id, i+1, len(commands), lockWait, elapsed)
+		}
 	}
-	return cmd.id != "", nil
+	return len(commands) > 0, nil
+}
+
+// Select once under the cluster lock. A configuration change has its own
+// commit boundary. A malformed command cannot strand a valid prefix or let
+// later commands pass it: it becomes a hard error at the next batch head.
+func (s Store) pendingCommands(ctx context.Context, tx pgx.Tx) ([]workerCommand, error) {
+	// Read one clock value after the statement snapshot. statement_timestamp()
+	// can predate a concurrent insert that became visible just before the snapshot.
+	rows, err := tx.Query(ctx, `WITH pickup AS MATERIALIZED (SELECT clock_timestamp() AS picked_at)
+		SELECT id::text, tenant_id, kind, payload_version, payload,
+		created_at, (SELECT picked_at FROM pickup) FROM operations
+		WHERE cluster_id=$1 AND state='PENDING' ORDER BY seq LIMIT $2`, s.Cluster, workerBatchLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var commands []workerCommand
+	for rows.Next() {
+		var cmd workerCommand
+		var version int
+		var payload []byte
+		if err := rows.Scan(&cmd.id, &cmd.tenant, &cmd.kind, &version, &payload, &cmd.created, &cmd.picked); err != nil {
+			return nil, err
+		}
+		if cmd.kind == "configure" && len(commands) > 0 {
+			break
+		}
+		if err := cmd.decode(version, payload); err != nil {
+			if len(commands) == 0 {
+				return nil, s.commandError(cmd, err)
+			}
+			break
+		}
+		if commands == nil {
+			commands = make([]workerCommand, 0, workerBatchLimit)
+		}
+		commands = append(commands, cmd)
+		if cmd.kind == "configure" {
+			break
+		}
+	}
+	return commands, rows.Err()
+}
+
+func (s Store) commandError(cmd workerCommand, err error) error {
+	if cmd.id == "" {
+		return err
+	}
+	return fmt.Errorf("cluster %q operation %s (%s): %w", s.Cluster, cmd.id, cmd.kind, err)
+}
+
+// A deferred constraint or a lost commit response cannot be attributed to
+// one command. Preserve all operation IDs for reconciliation, never payloads.
+func (s Store) batchError(stage string, commands []workerCommand, err error) error {
+	if len(commands) == 0 {
+		return fmt.Errorf("cluster %q %s scan: %w", s.Cluster, stage, err)
+	}
+	ids := make([]string, len(commands))
+	for i := range commands {
+		ids[i] = commands[i].id
+	}
+	return fmt.Errorf("cluster %q %s batchId=%s operations=%v: %w", s.Cluster, stage, ids[0], ids, err)
+}
+
+type workerStep struct {
+	workerPlacement
+	at       time.Time
+	revision int64
+	expired  int
+	outcome  workerOutcome
+}
+
+func (s Store) decide(ctx context.Context, tx pgx.Tx, cmd workerCommand, policy *string, revision int64, writes *pgx.Batch) (workerStep, error) {
+	step := workerStep{revision: revision}
+	// Use a fresh database time per command, never the transaction start time.
+	// The deadline index lets the usual manual-only path skip the expiration scan.
+	var earliest *time.Time
+	err := tx.QueryRow(ctx, `SELECT clock_timestamp(), min(deadline_at) FROM tasks
+		WHERE cluster_id=$1 AND status='RUNNING' AND deadline_at IS NOT NULL`, s.Cluster).Scan(&step.at, &earliest)
+	if err != nil {
+		return step, err
+	}
+	if earliest != nil && !step.at.Before(*earliest) {
+		step.expired, err = s.expireWorkerTasks(ctx, tx, step.at)
+		if err != nil {
+			return step, err
+		}
+	}
+	if cmd.id != "" {
+		step.outcome, err = s.applyWorkerCommand(ctx, tx, cmd, step.at, policy)
+		if err != nil {
+			return step, err
+		}
+	}
+	step.workerPlacement, err = s.placeWorkerTasks(ctx, tx, *policy, step.at)
+	if err != nil {
+		return step, err
+	}
+	if step.expired != 0 || step.placed != 0 || step.outcome.changed {
+		step.revision++
+	}
+	if cmd.id != "" {
+		// Capture the receipt now, before a later command can modify this task.
+		err = s.finalizeWorkerCommand(ctx, tx, cmd, step, *policy, writes)
+	}
+	return step, err
+}
+
+// Only receipts and the final cluster version can be deferred: the next
+// decision needs all preceding task and allocation mutations inside the tx.
+func (s Store) flushWorkerWrites(ctx context.Context, tx pgx.Tx, writes *pgx.Batch, commands []workerCommand) error {
+	results := tx.SendBatch(ctx, writes)
+	defer results.Close()
+	for _, cmd := range commands {
+		tag, err := results.Exec()
+		if err := workerAffected(tag, err, 1, "resolve operation"); err != nil {
+			return s.commandError(cmd, err)
+		}
+	}
+	if writes.Len() > len(commands) {
+		tag, err := results.Exec()
+		if err := workerAffected(tag, err, 1, "publish cluster version"); err != nil {
+			return err
+		}
+	}
+	return results.Close()
+}
+
+func (step workerStep) log(cluster, policy string, cmd workerCommand, batchID string, index, size int, lockWait, elapsed time.Duration) {
+	var queueWait, commandWait time.Duration
+	if cmd.id != "" {
+		queueWait = cmd.picked.Sub(cmd.created)
+		commandWait = step.at.Sub(cmd.created)
+	}
+	slog.Info("worker cycle committed", "cluster", cluster, "operation", cmd.id, "action", cmd.kind,
+		"task", step.outcome.taskID, "result", step.outcome.statusCode, "policy", policy, "revision", step.revision,
+		"lockWait", lockWait, "cycleTime", elapsed, "expired", step.expired, "placed", step.placed,
+		"batchId", batchID, "batchIndex", index, "batchSize", size, "queueWait", queueWait,
+		"commandWait", commandWait, "candidates", step.candidates)
 }
 
 func (c *workerCommand) decode(version int, payload []byte) error {
@@ -227,7 +351,8 @@ func (s Store) applyWorkerCommand(ctx context.Context, tx pgx.Tx, c workerComman
 	}
 }
 
-func (s Store) finalizeWorkerCommand(ctx context.Context, tx pgx.Tx, c workerCommand, out workerOutcome, policy string, revision int64, now time.Time) error {
+func (s Store) finalizeWorkerCommand(ctx context.Context, tx pgx.Tx, c workerCommand, step workerStep, policy string, writes *pgx.Batch) error {
+	out := step.outcome
 	var body struct {
 		Task      *taskView `json:"task,omitempty"`
 		Revision  string    `json:"revision,omitempty"`
@@ -241,7 +366,7 @@ func (s Store) finalizeWorkerCommand(ctx context.Context, tx pgx.Tx, c workerCom
 	}
 	if c.kind == "configure" {
 		body.Policy = policy
-		body.Revision = strconv.FormatInt(revision, 10)
+		body.Revision = strconv.FormatInt(step.revision, 10)
 	}
 	if out.taskID != 0 {
 		view, err := scanTask(tx.QueryRow(ctx, `SELECT `+taskColumns+` FROM tasks WHERE cluster_id=$1 AND tenant_id=$2 AND id=$3`,
@@ -250,18 +375,11 @@ func (s Store) finalizeWorkerCommand(ctx context.Context, tx pgx.Tx, c workerCom
 			return err
 		}
 		if view.Status == "QUEUED" {
-			var total, largest int
-			if err := tx.QueryRow(ctx, `SELECT COALESCE(sum(free),0), COALESCE(max(free),0) FROM (
-				SELECT count(*) AS free FROM gpu_slots g LEFT JOIN allocations a USING (cluster_id,node,slot)
-				WHERE g.cluster_id=$1 AND a.task_id IS NULL GROUP BY g.node
-			) n`, s.Cluster).Scan(&total, &largest); err != nil {
-				return err
-			}
-			reason := scheduler.WaitReason(total, largest, view.GPUs)
+			reason := scheduler.WaitReason(step.free, step.largest, view.GPUs)
 			view.WaitReason = &reason
 		}
 		body.Task = &view
-		body.Revision = strconv.FormatInt(revision, 10)
+		body.Revision = strconv.FormatInt(step.revision, 10)
 	}
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
@@ -271,10 +389,10 @@ func (s Store) finalizeWorkerCommand(ctx context.Context, tx pgx.Tx, c workerCom
 	if out.code != "" {
 		state = "REJECTED"
 	}
-	tag, err := tx.Exec(ctx, `UPDATE operations SET state=$4, result=$5, resolved_at=$6
+	writes.Queue(`UPDATE operations SET state=$4, result=$5, resolved_at=$6
 		WHERE cluster_id=$1 AND tenant_id=$2 AND id=$3 AND state='PENDING'`,
-		s.Cluster, c.tenant, c.id, state, Result{StatusCode: out.statusCode, Body: jsonBody}, now)
-	return workerAffected(tag, err, 1, "resolve operation")
+		s.Cluster, c.tenant, c.id, state, Result{StatusCode: out.statusCode, Body: jsonBody}, step.at)
+	return nil
 }
 
 func workerAffected(tag pgconn.CommandTag, err error, want int, action string) error {
