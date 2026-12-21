@@ -29,6 +29,8 @@ docker compose down
 
 ## 实现与取舍
 
+[架构图与原理详解](docs/architecture.md) · [单独查看系统总图（SVG）](docs/architecture.svg)。从 4 → 2 → 1 卡示例追踪提交、排队、释放和重放，再看双 Worker 如何避免重复分配，以及旧快照为何不会覆盖新状态。
+
 ```mermaid
 flowchart LR
   UI[React 控制台] --> API[Go API]
