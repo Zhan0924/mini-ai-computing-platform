@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { slotIsUsed, statusNames } from './api'
-import type { Node, Snapshot, Task } from './api'
-import type { Activity } from './dashboard'
+import type { HistoryPage, Node, Snapshot, Task } from './api'
+import type { Activity, HistoryDirection, HistoryView } from './dashboard'
 
 export const timeFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' })
 const dateFormat = new Intl.DateTimeFormat('zh-CN', {
@@ -106,50 +106,114 @@ function Deadline({ task, receivedAt, serverTime }: { task: Task; receivedAt: nu
   return <><TaskTime value={task.deadlineAt} />{active && <span className="deadline-note">{remaining ? `剩余 ${age(remaining)}` : '已到截止时间，等待结算'}</span>}</>
 }
 
-export function TaskTable({ snapshot, receivedAt, activities, canWrite, onAction }: {
+type TaskAction = (target: string, kind: 'complete' | 'cancel') => void
+type BrowseHistory = (direction: HistoryDirection) => void
+
+const activeColumns = ['ID', '任务名称', '状态', 'GPU', '节点', '等待原因', '开始时间', '截止时间', '操作']
+const historyColumns = ['ID', '任务名称', '状态', 'GPU', '节点', '开始时间', '截止时间', '结束时间']
+
+function TaskRows({ tasks, headingId, actions }: {
+  tasks: Task[]
+  headingId: string
+  actions?: { serverTime: string; receivedAt: number; canWrite: boolean; busy: Set<string>; onAction: TaskAction }
+}) {
+  return <div className="table-scroll"><table role="table" aria-labelledby={headingId}>
+    <thead role="rowgroup"><tr role="row">
+      {(actions ? activeColumns : historyColumns).map((label) => <th role="columnheader" scope="col" key={label}>{label}</th>)}
+    </tr></thead>
+    <tbody role="rowgroup">
+      {tasks.map((task) => {
+        const disabled = !actions?.canWrite || actions.busy.has(task.id)
+        const running = task.status === 'RUNNING'
+        const actionable = running || task.status === 'QUEUED'
+        return <tr role="row" key={task.id} data-testid={`task-${task.id}`}>
+          <td role="cell" data-label="ID" className="task-id">#{task.id}</td>
+          <td role="cell" data-label="任务名称" className="task-name">{task.name}</td>
+          <td role="cell" data-label="状态"><span className={`task-status ${task.status.toLowerCase()}`} data-testid={`task-status-${task.id}`} data-status={task.status}>
+            <i aria-hidden="true" />{statusNames[task.status] ?? `未知状态（${task.status}）`}
+          </span></td>
+          <td role="cell" data-label="GPU">{task.gpus}</td>
+          <td role="cell" data-label="节点"><span className="node-name">{task.node ?? '—'}</span></td>
+          {actions && <td role="cell" data-label="等待原因" data-wait-reason={task.waitReason ?? undefined}><span title={task.waitReason ?? undefined}>{task.waitReason ? reasons[task.waitReason] ?? task.waitReason : '—'}</span></td>}
+          <td role="cell" data-label="开始时间"><TaskTime value={task.startedAt} /></td>
+          <td role="cell" data-label="截止时间">{actions
+            ? <Deadline task={task} serverTime={actions.serverTime} receivedAt={actions.receivedAt} />
+            : <TaskTime value={task.deadlineAt} />}</td>
+          {actions ? <td role="cell" data-label="操作"><div className="row-actions">
+            {running && <button type="button" className="secondary-button finish" disabled={disabled} onClick={() => actions.onAction(task.id, 'complete')}>完成</button>}
+            {actionable && <button type="button" className="secondary-button cancel" disabled={disabled} onClick={() => actions.onAction(task.id, 'cancel')}>取消</button>}
+            {!actionable && <span className="muted">—</span>}
+          </div></td> : <td role="cell" data-label="结束时间"><TaskTime value={task.finishedAt} /></td>}
+        </tr>
+      })}
+    </tbody>
+  </table></div>
+}
+
+const TaskHistory = memo(function TaskHistory({ first, active, revision, history, onBrowse }: {
+  first?: HistoryPage
+  active?: Task[]
+  revision?: string
+  history: HistoryView
+  onBrowse: BrowseHistory
+}) {
+  const loading = history.status === 'loading'
+  const page = history.status === 'invalidated' ? undefined : history.page ?? first
+  const number = history.cursors.length + 1
+  let tasks = page?.tasks
+  // An older-page request can observe a completion before the dashboard poll does.
+  // Keep the active snapshot authoritative until that poll catches up.
+  if (tasks?.length && active?.length && history.page && revision && BigInt(history.page.revision) > BigInt(revision)) {
+    const activeIds = new Set(active.map(({ id }) => id))
+    tasks = tasks.filter(({ id }) => !activeIds.has(id))
+  }
+
+  return <section className="panel tasks history" data-testid="task-history" aria-labelledby="history-heading">
+    <header className="panel-head table-head">
+      <div><p className="eyebrow">已结束 · 按任务 ID 从新到旧</p><h2 id="history-heading">任务历史</h2></div>
+    </header>
+    <nav className="history-nav" aria-label="任务历史分页">
+      <p className="history-page" role="status">{page && <>第 {number} 页<span> · 本页 {tasks?.length ?? 0} 条</span></>}</p>
+      <div className="history-actions">
+        <button type="button" className="secondary-button" aria-disabled={!page || (number === 1 && !loading && history.status !== 'error')}
+          onClick={() => onBrowse('newest')}>回到最新</button>
+        <button type="button" className="secondary-button" aria-disabled={number === 1 || loading}
+          onClick={() => onBrowse('previous')}><span aria-hidden="true">‹ </span>上一页</button>
+        <button type="button" className="secondary-button" aria-disabled={page?.nextBefore == null || loading}
+          onClick={() => onBrowse('next')}>下一页<span aria-hidden="true"> ›</span></button>
+      </div>
+    </nav>
+    {loading && <p className="history-message" role="status">正在加载历史任务…</p>}
+    {history.status === 'error' && <p className="history-message" role="alert">无法加载历史任务，已保留当前页。请重试。</p>}
+    <div aria-busy={loading}>
+      {tasks?.length ? <TaskRows tasks={tasks} headingId="history-heading" />
+        : <div className="empty tasks-empty"><strong>{history.status === 'invalidated' ? '集群数据已变更，等待重新同步'
+          : !page ? '等待任务历史' : number === 1 ? '还没有已结束的任务' : '本页暂无可显示的历史任务'}</strong></div>}
+    </div>
+  </section>
+})
+
+export function TaskTable({ snapshot, history, receivedAt, activities, canWrite, onAction, onBrowse }: {
   snapshot: Snapshot | null
+  history: HistoryView
   receivedAt: number
   activities: Activity[]
   canWrite: boolean
-  onAction: (target: string, kind: 'complete' | 'cancel') => void
+  onAction: TaskAction
+  onBrowse: BrowseHistory
 }) {
   const busy = new Set<string>()
   for (const { intent: { command } } of activities) if (command.kind !== 'submit') busy.add(command.target)
-  return (
-    <section className="panel tasks" data-testid="task-list" data-generation={snapshot?.generation} data-revision={snapshot?.revision} aria-labelledby="tasks-heading">
-      <header className="panel-head table-head"><div><p className="eyebrow">任务与历史</p><h2 id="tasks-heading">任务列表</h2></div>
+  return <div className="task-list" data-testid="task-list" data-generation={snapshot?.generation} data-revision={snapshot?.revision}>
+    <section className="panel tasks" aria-labelledby="tasks-heading">
+      <header className="panel-head table-head"><div><p className="eyebrow">排队与运行</p><h2 id="tasks-heading">活动任务</h2></div>
         {snapshot && <span className="revision" title={`快照版本 ${snapshot.revision}`}>{snapshot.tasks.length} 个任务 · v{snapshot.revision}</span>}
       </header>
-      {snapshot?.tasks.length ? <div className="table-scroll"><table role="table">
-        <thead role="rowgroup"><tr role="row">
-          {['ID', '任务名称', '状态', 'GPU', '节点', '等待原因', '开始时间', '截止时间', '结束时间', '操作'].map((label) => <th role="columnheader" scope="col" key={label}>{label}</th>)}
-        </tr></thead>
-        <tbody role="rowgroup">
-          {snapshot.tasks.map((task) => {
-            const disabled = !canWrite || busy.has(task.id)
-            const running = task.status === 'RUNNING'
-            const actionable = running || task.status === 'QUEUED'
-            return <tr role="row" key={task.id} data-testid={`task-${task.id}`}>
-              <td role="cell" data-label="ID" className="task-id">#{task.id}</td>
-              <td role="cell" data-label="任务名称" className="task-name">{task.name}</td>
-              <td role="cell" data-label="状态"><span className={`task-status ${task.status.toLowerCase()}`} data-testid={`task-status-${task.id}`} data-status={task.status}>
-                <i aria-hidden="true" />{statusNames[task.status] ?? `未知状态（${task.status}）`}
-              </span></td>
-              <td role="cell" data-label="GPU">{task.gpus}</td>
-              <td role="cell" data-label="节点"><span className="node-name">{task.node ?? '—'}</span></td>
-              <td role="cell" data-label="等待原因" data-wait-reason={task.waitReason ?? undefined}><span title={task.waitReason ?? undefined}>{task.waitReason ? reasons[task.waitReason] ?? task.waitReason : '—'}</span></td>
-              <td role="cell" data-label="开始时间"><TaskTime value={task.startedAt} /></td>
-              <td role="cell" data-label="截止时间"><Deadline task={task} serverTime={snapshot.serverTime} receivedAt={receivedAt} /></td>
-              <td role="cell" data-label="结束时间"><TaskTime value={task.finishedAt} /></td>
-              <td role="cell" data-label="操作"><div className="row-actions">
-                {running && <button type="button" className="secondary-button finish" disabled={disabled} onClick={() => onAction(task.id, 'complete')}>完成</button>}
-                {actionable && <button type="button" className="secondary-button cancel" disabled={disabled} onClick={() => onAction(task.id, 'cancel')}>取消</button>}
-                {!actionable && <span className="muted">—</span>}
-              </div></td>
-            </tr>
-          })}
-        </tbody>
-      </table></div> : <div className="empty tasks-empty"><span className="empty-icon" aria-hidden="true">▤</span><strong>{snapshot ? '还没有任务' : '等待任务快照'}</strong><p>{snapshot ? '新建任务后，可在此查看排队、分配与结束状态。' : '连接后会显示集群中的任务。'}</p></div>}
+      {snapshot?.tasks.length ? <TaskRows tasks={snapshot.tasks} headingId="tasks-heading"
+        actions={{ serverTime: snapshot.serverTime, receivedAt, canWrite, busy, onAction }} />
+        : <div className="empty tasks-empty"><span className="empty-icon" aria-hidden="true">▤</span><strong>{snapshot ? '没有活动任务' : '等待任务快照'}</strong>
+          <p>{snapshot ? '新建任务后，可在此查看排队与运行状态。' : '连接后会显示集群中的活动任务。'}</p></div>}
     </section>
-  )
+    <TaskHistory first={snapshot?.history} active={snapshot?.tasks} revision={snapshot?.revision} history={history} onBrowse={onBrowse} />
+  </div>
 }
