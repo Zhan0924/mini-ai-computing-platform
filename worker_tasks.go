@@ -79,22 +79,53 @@ func (s Store) finishWorkerTask(ctx context.Context, tx pgx.Tx, t workerTask, no
 	return workerAffected(tag, err, 1, "finish task")
 }
 
-func (s Store) placeWorkerTasks(ctx context.Context, tx pgx.Tx, policy string, now time.Time) (int, error) {
+type workerPlacement struct {
+	free, largest, candidates, placed int
+}
+
+func (s Store) queuedCandidates(ctx context.Context, tx pgx.Tx, policy string, free, largest int) ([]scheduler.Job, error) {
+	var rows pgx.Rows
+	var err error
+	if policy == scheduler.StrictBest {
+		// Every admitted job uses at least one slot. Never filter a blocking head.
+		rows, err = tx.Query(ctx, `SELECT id, gpus FROM tasks
+			WHERE cluster_id=$1 AND status='QUEUED' ORDER BY id LIMIT $2`, s.Cluster, free)
+	} else {
+		// Free capacity only decreases during Plan. Once a job of size d
+		// cannot fit, neither can any later job of size d. Use one indexed
+		// prefix per feasible demand, then restore global queue order.
+		rows, err = tx.Query(ctx, `SELECT q.id, demand.gpus
+			FROM generate_series(1, $2::int) AS demand(gpus)
+			CROSS JOIN LATERAL (
+				SELECT id FROM tasks
+				WHERE cluster_id=$1 AND status='QUEUED' AND gpus=demand.gpus
+				ORDER BY id LIMIT ($3::int / demand.gpus)
+			) q ORDER BY q.id`, s.Cluster, largest, free)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowToStructByPos[scheduler.Job])
+}
+
+func (s Store) placeWorkerTasks(ctx context.Context, tx pgx.Tx, policy string, now time.Time) (workerPlacement, error) {
+	var stats workerPlacement
 	nodes, err := s.freeWorkerNodes(ctx, tx)
 	if err != nil || len(nodes) == 0 {
-		return 0, err
+		return stats, err
 	}
-	rows, err := tx.Query(ctx, `SELECT id, gpus FROM tasks WHERE cluster_id=$1 AND status='QUEUED' ORDER BY id`, s.Cluster)
-	if err != nil {
-		return 0, err
+	for _, node := range nodes {
+		stats.free += len(node.Free)
+		stats.largest = max(stats.largest, len(node.Free))
 	}
-	jobs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[scheduler.Job])
+	jobs, err := s.queuedCandidates(ctx, tx, policy, stats.free, stats.largest)
 	if err != nil || len(jobs) == 0 {
-		return 0, err
+		return stats, err
 	}
+	stats.candidates = len(jobs)
 	plan := scheduler.Plan(nodes, jobs, policy)
 	if err := scheduler.ValidatePlan(nodes, jobs, plan); err != nil {
-		return 0, fmt.Errorf("invalid placement plan: %w", err)
+		return stats, fmt.Errorf("invalid placement plan: %w", err)
 	}
 	for _, placement := range plan {
 		tag, err := tx.Exec(ctx, `UPDATE tasks SET status='RUNNING', node=$3, started_at=$4,
@@ -102,16 +133,31 @@ func (s Store) placeWorkerTasks(ctx context.Context, tx pgx.Tx, policy string, n
 			WHERE cluster_id=$1 AND id=$2 AND status='QUEUED'`,
 			s.Cluster, placement.ID, placement.Node, now)
 		if err := workerAffected(tag, err, 1, "start queued task"); err != nil {
-			return 0, fmt.Errorf("task %d: %w", placement.ID, err)
+			return stats, fmt.Errorf("task %d: %w", placement.ID, err)
 		}
 		tag, err = tx.Exec(ctx, `INSERT INTO allocations (cluster_id,node,slot,task_id)
 			SELECT $1, $2, slot, $3 FROM unnest($4::integer[]) AS slots(slot)`,
 			s.Cluster, placement.Node, placement.ID, placement.Slots)
 		if err := workerAffected(tag, err, len(placement.Slots), "assign slots"); err != nil {
-			return 0, fmt.Errorf("task %d: %w", placement.ID, err)
+			return stats, fmt.Errorf("task %d: %w", placement.ID, err)
+		}
+		// Only lengths are needed for wait reasons after all placements.
+		for i := range nodes {
+			if nodes[i].Name == placement.Node {
+				nodes[i].Free = nodes[i].Free[len(placement.Slots):]
+				break
+			}
+		}
+		stats.free -= len(placement.Slots)
+	}
+	stats.placed = len(plan)
+	if stats.placed > 0 {
+		stats.largest = 0
+		for _, node := range nodes {
+			stats.largest = max(stats.largest, len(node.Free))
 		}
 	}
-	return len(plan), nil
+	return stats, nil
 }
 
 func (s Store) freeWorkerNodes(ctx context.Context, tx pgx.Tx) ([]scheduler.Node, error) {
