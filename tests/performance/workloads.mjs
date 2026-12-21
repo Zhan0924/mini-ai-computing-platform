@@ -65,11 +65,11 @@ export function summarize(run) {
   report.writes = writeMetrics(client.operations);
   report.reads = readsByShape(client.reads);
   report.resources = resourceMetrics(evidence.samples);
-  for (const phase of report.phases) {
-    const operations = writesByPhase[phase.phase] ?? [];
-    if (operations.length) phase.writes = writeMetrics(operations);
-  }
   if (report.mode === 'performance') {
+    report.writesByPhase = Object.fromEntries(Object.entries(writesByPhase).map(([name, operations]) => [name, writeMetrics(operations)]));
+    for (const phase of report.phases) {
+      if (Object.hasOwn(report.writesByPhase, phase.phase)) phase.writes = report.writesByPhase[phase.phase];
+    }
     const levels = Object.groupBy(report.phases.filter(phase => phase.scenario === 'write-load'), phase => phase.concurrency);
     report.writeLoad = Object.fromEntries(Object.entries(levels).map(([concurrency, rounds]) => {
       const ops = rounds.flatMap(round => writesByPhase[round.phase]);
@@ -196,7 +196,11 @@ export async function runPerformance(run, quick) {
     assertUnchanged(polled, stable);
     assert.notEqual(polled.oldestPendingAt, null);
     assert.equal(Date.parse(polled.oldestPendingAt), Date.parse(pending.oldestPendingAt), 'conditional response lost the current pending timestamp');
-    phase({ scenario: 'durable-backlog', pending: pending.pending, oldestPendingAt: pending.oldestPendingAt, revision: pending.revision });
+    const operationIds = deferred.map(receipt => receipt.operationId);
+    evidence.expectPausedBatch(operationIds, pending.observedAtMicros);
+    for (const receipt of deferred) receipt.expectedCandidates = 0;
+    phase({ scenario: 'durable-backlog', pending: pending.pending, oldestPendingAt: pending.oldestPendingAt,
+      observedAtMicros: pending.observedAtMicros, operationIds, revision: pending.revision });
   } finally {
     await stack.dc(['unpause', 'worker'], { cleanup: true });
   }
@@ -238,8 +242,11 @@ export async function runPerformance(run, quick) {
       writesPerSecond: rate(count, seconds) });
   }
   mark('backlog-release');
+  // In the one-GPU backlog, Plan should see only as many candidates as each release can place.
   await client.end(holdA, 'complete');
+  client.operations.at(-1).expectedCandidates = holdA.gpus;
   await client.end(holdB, 'complete');
+  client.operations.at(-1).expectedCandidates = holdB.gpus;
   const released = await client.snapshot('dashboard');
   assert.deepEqual(released.tasks.filter(task => task.status === 'RUNNING').toSorted(idOrder).map(task => task.id),
     queue.toSorted(idOrder).slice(0, 6).map(task => task.id), 'oldest six queued tasks should claim the released slots');
