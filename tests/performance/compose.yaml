@@ -1,0 +1,6 @@
+services:
+  api:
+    # Replace, rather than append to, the demo stack's fixed host port.
+    ports: !override
+      - target: 8080
+        host_ip: 127.0.0.1
