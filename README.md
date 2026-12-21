@@ -58,6 +58,16 @@ docker compose run --rm --no-deps api replay
 
 ### HTTP
 
+控制台将活动任务与任务历史分开展示。任务历史按提交 ID 倒序，每页 20 条；浏览旧页时新任务不会把当前页顶走。选择「回到最新」查看最新历史。历史按提交顺序而非结束时间排列。
+
+| 读取方式 | 返回内容 |
+| --- | --- |
+| `GET /api/v1/snapshot?view=dashboard` | 同一数据库快照中的节点、全部排队与运行任务、`history` 终态首页 |
+| 上述 URL 追加 `&generation=<UUID>&since=<revision>` | 代际和版本同时匹配时仅返回 `unchanged:true`、两项版本、`serverTime` 和 `oldestPendingAt`；任一变化即返回完整控制台视图 |
+| `GET /api/v1/history?generation=<UUID>&before=<nextBefore>` | 仅当前租户的已完成和已取消任务；省略 `before` 从第一页开始。返回 `generation`、`revision`、`tasks`、`nextBefore` |
+
+ID、版本和游标都按字符串传递。下一页不包含游标对应的任务；`nextBefore:null` 表示末页。非法参数返回 400，历史请求代际过期返回 409，客户端应重新拉取控制台。条件读取是按版本刷新，不是逐行事件流。未变化时仍更新服务器时钟与待办提示。
+
 `GET /api/v1/snapshot` 读取同一版本的节点与任务。三个 POST 分别为 `/api/v1/tasks`、`/api/v1/tasks/{id}/complete`、`/api/v1/tasks/{id}/cancel`，后两者发送 `{}`。例（需要 curl、jq 和 uuidgen）：
 
 ```sh
@@ -73,7 +83,22 @@ curl -i "$base/tasks" -H 'Content-Type: application/json' \
 
 ## 开发与验证
 
-[正式验收报告](docs/acceptance-report.md) · [80 项集成测试用例](docs/integration-tests.md) · [首次测试与问题分析](docs/integration-report.md)
+[正式验收报告](docs/acceptance-report.md) · [80 项集成测试用例](docs/integration-tests.md) · [首次测试与问题分析](docs/integration-report.md) · [性能与稳定性基线](docs/performance-report.md)
+
+**一键集成回归**：在仓库根目录运行 `bash scripts/test-integration.sh`。需要 Bash、Go 1.25+、Node 24+、npm、Python 3、Ruby（读取 YAML）、curl 和带 Compose v2 的 Docker。首次安装 Playwright 浏览器需要网络及系统依赖；可设置 `QA_BROWSER` 指向本机 Chrome 可执行文件。脚本使用独立项目、回环临时端口和一次性 PostgreSQL，退出时清理容器及卷，证据目录见终端 `Evidence:`。Docker 默认地址池耗尽时可指定未使用的私有网段，如 `QA_SUBNET=10.247.230.0/27`。
+
+默认对并发抢卡、终态竞争、释放补位、队首顺序与同键写入各跑 20 轮；`QA_ROUNDS=1` 仅用于快速诊断。自动回归包括 Go 数据库测试、真实浏览器、双 API/Worker、故障注入与恢复、策略回放和 Job YAML 检查。Kubernetes 设计说明、真实设备和外部访问权限不由自动化验证。测试日志和页面截图仅用于本机分析，分享前请脱敏。
+
+**性能和稳定性**（Node 24+、Docker Compose 2.24.4+）：每次创建独立栈，默认结果在 `test-results/`，可用 `--output 新目录` 指定位置。查看 `summary.json` 的结果和配套日志，不用短跑估算生产容量。
+
+```sh
+bash scripts/test-performance.sh --quick  # 小规模核对负载、历史分页及条件刷新
+bash scripts/test-performance.sh          # 分档并发、积压、历史增长和对照读
+bash scripts/test-stability.sh --quick    # 观察采样与回收路径
+bash scripts/test-stability.sh --seconds 3600
+```
+
+**本地开发**：
 
 本地建议 Go 1.25+、Node 24、npm。开发服务以 `DATABASE_URL` 指向各自权限的 PostgreSQL，依次启动 `go run . migrate`、`go run . worker`、`go run . api`。API 默认 8080，Worker 健康端口 8081；`HTTP_ADDR` 可覆盖。开发构建从 `web/dist` 提供页面，或在 `web/` 运行 `npm run dev`。生产构建使用 `go build -tags release -o platform .`。
 
@@ -102,7 +127,7 @@ docker stop mini-ai-test
 
 ## 边界与扩展
 
-首版是单集群、本地租户演示，不提供生产身份认证、跨集群迁移、数据库高可用、真实设备遥测或硬件执行。全量快照和历史回执会随使用增长；长时间运行需增加历史分页、归档和背压。GPU 分配率不等于硬件计算利用率。
+当前是单集群、本地租户演示，不提供生产身份认证、跨集群迁移、数据库高可用、真实设备遥测或硬件执行。控制台限制历史页大小，但活动队列、历史存储和兼容全量接口没有上限，长时间运行仍需归档和背压。GPU 分配率不等于硬件计算利用率。
 
 - [调度、拓扑、执行、租户和多集群如何演进](docs/evolution.md)
 - [Kubernetes 接入与 Pending 排障](docs/kubernetes.md) · [GPU Job 示例](docs/gpu-job.yaml)

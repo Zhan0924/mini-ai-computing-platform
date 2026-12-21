@@ -44,7 +44,7 @@ function Overview({ snapshot }: { snapshot: Snapshot | null }) {
 
 export function App() {
   const [dashboard] = useState(() => new Dashboard())
-  const { snapshot, receivedAt, sync, activities, feedback, storageWarning, writesReady, submissionsFinished } = useSyncExternalStore(
+  const { snapshot, history, receivedAt, sync, activities, feedback, storageWarning, writesReady, submissionsFinished } = useSyncExternalStore(
     dashboard.subscribe, dashboard.getView,
   )
   useEffect(dashboard.start, [dashboard])
@@ -85,7 +85,8 @@ export function App() {
           <Resources nodes={snapshot?.nodes} />
         </div>
         <Operations activities={activities} snapshot={snapshot} receivedAt={receivedAt} canRetry={writesReady} onRetry={dashboard.retry} />
-        <TaskTable snapshot={snapshot} receivedAt={receivedAt} activities={activities} canWrite={writesReady} onAction={dashboard.act} />
+        <TaskTable snapshot={snapshot} history={history} receivedAt={receivedAt} activities={activities}
+          canWrite={writesReady} onAction={dashboard.act} onBrowse={dashboard.browseHistory} />
         <footer className="footer"><span>迷你智算平台 · 单集群整卡调度</span><span>连接正常时，每 2 秒同步一次</span></footer>
       </main>
     </>

@@ -115,7 +115,8 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 .slot.used strong { color: #e1d9ff; }
 .node-empty { color: var(--muted); font-size: 12px; }
 
-.operations, .tasks { margin-top: 16px; }
+.operations, .task-list { margin-top: 16px; }
+.task-list { display: grid; gap: 16px; }
 .operations-head { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 13px 20px; }
 .operation-heading { display: flex; align-items: center; gap: 11px; }
 .operation-heading h2 { font-size: 16px; }
@@ -133,6 +134,13 @@ fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }
 
 .table-head { padding-bottom: 15px; }
 .revision { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; text-align: right; }
+.history-nav { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 9px 16px; padding: 0 20px 13px; }
+.history-page { min-height: 1em; color: var(--text); font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.history-page span { color: var(--muted); font-weight: 400; }
+.history-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.history-actions .secondary-button { min-height: 36px; padding-inline: 10px; font-size: 12px; }
+.history-actions .secondary-button[aria-disabled='true'] { cursor: not-allowed; border-color: var(--border); background: var(--surface-inset); color: var(--muted); }
+.history-message { margin: 0 20px 12px; color: var(--amber); font-size: 12px; line-height: 1.5; }
 .table-scroll { overflow-x: auto; border-radius: 0 0 15px 15px; }
 .tasks table { width: 100%; border-collapse: collapse; text-align: left; font-size: 12px; }
 .tasks th { color: #b6c3dd; font-size: 11px; font-weight: 650; white-space: nowrap; background: #10192b; }

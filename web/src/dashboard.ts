@@ -1,5 +1,5 @@
 import { API, POLL_MS, TASKS, resultError, statusNames } from './api'
-import type { Receipt, ResultBody, Snapshot, TaskInput } from './api'
+import type { HistoryResponse, Receipt, ResultBody, Snapshot, SnapshotResponse, TaskInput } from './api'
 
 export const STORAGE_KEY = `mini-ai-console:v1:${API}`
 
@@ -28,8 +28,20 @@ interface Feedback {
   text: string
 }
 
+export type HistoryDirection = 'newest' | 'previous' | 'next'
+
+export interface HistoryView {
+  // Keep only the displayed older page and the cursor trail. Page one always comes from the latest snapshot.
+  cursors: string[]
+  page: HistoryResponse | null
+  status: 'idle' | 'loading' | 'error' | 'invalidated'
+}
+
+const newestHistory: HistoryView = { cursors: [], page: null, status: 'idle' }
+
 interface View {
   snapshot: Snapshot | null
+  history: HistoryView
   receivedAt: number
   sync: 'connecting' | 'online' | 'stale'
   writesReady: boolean
@@ -51,11 +63,12 @@ interface Polling {
 
 export class Dashboard {
   private view: View = {
-    snapshot: null, receivedAt: 0, sync: 'connecting', writesReady: false, activities: [],
+    snapshot: null, history: newestHistory, receivedAt: 0, sync: 'connecting', writesReady: false, activities: [],
     feedback: null, storageWarning: null, submissionsFinished: 0,
   }
   private listeners = new Set<() => void>()
   private polling: Polling | null = null
+  private historyRequest: AbortController | null = null
   private storageReadable = true
 
   subscribe = (listener: () => void) => {
@@ -97,11 +110,36 @@ export class Dashboard {
     return () => {
       polling.controller.abort()
       window.clearInterval(timer)
-      if (this.polling === polling) this.polling = null
+      if (this.polling === polling) {
+        this.polling = null
+        this.cancelHistoryRequest()
+      }
     }
   }
 
   dismiss = () => this.update({ feedback: null })
+
+  browseHistory = (direction: HistoryDirection) => {
+    const polling = this.polling
+    const { snapshot, history } = this.view
+    if (!polling || !snapshot || history.status === 'invalidated') return
+
+    if (direction === 'newest') {
+      if (history !== newestHistory) {
+        this.cancelHistoryRequest()
+        this.update({ history: newestHistory })
+      }
+      return
+    }
+    if (history.status === 'loading') return
+    if (direction === 'previous') {
+      if (history.cursors.length === 1) this.update({ history: newestHistory })
+      if (history.cursors.length > 1) void this.loadHistory(polling, snapshot.generation, history.cursors.slice(0, -1))
+    } else {
+      const next = (history.page ?? snapshot.history).nextBefore
+      if (next !== null) void this.loadHistory(polling, snapshot.generation, [...history.cursors, next])
+    }
+  }
 
   submit = (body: TaskInput) => this.begin({ kind: 'submit', path: TASKS, body })
 
@@ -157,25 +195,38 @@ export class Dashboard {
     if (polling.reading) return
     polling.reading = true
     const fence = polling.fence
+    const previous = this.view.snapshot
+    const query = new URLSearchParams({ view: 'dashboard' })
+    if (previous) {
+      query.set('generation', previous.generation)
+      query.set('since', previous.revision)
+    }
     try {
-      const response = await fetch(`${API}/snapshot`, { signal: requestSignal(polling), cache: 'no-store' })
+      const response = await fetch(`${API}/snapshot?${query}`, { signal: requestSignal(polling), cache: 'no-store' })
       if (!response.ok) throw new Error(`snapshot ${response.status}`)
-      const snapshot: Snapshot = await response.json()
+      const result: SnapshotResponse = await response.json()
       if (this.polling !== polling || fence !== polling.fence) return
 
-      const previous = this.view.snapshot
-      const changed = previous !== null && snapshot.generation !== previous.generation
-      if (changed) polling.floor = 0n
-      const revision = BigInt(snapshot.revision)
-      if (revision < polling.floor || (polling.blockedGeneration === snapshot.generation)) return
+      const changed = previous !== null && result.generation !== previous.generation
+      const revision = BigInt(result.revision)
+      if (polling.blockedGeneration === result.generation || (!changed && revision < polling.floor)) return
+      let snapshot: Snapshot
+      if ('unchanged' in result) {
+        if (!previous || changed || result.revision !== previous.revision) throw new Error('snapshot delta has no matching base')
+        snapshot = { ...previous, serverTime: result.serverTime, oldestPendingAt: result.oldestPendingAt }
+      } else {
+        snapshot = result
+      }
       polling.floor = revision
       polling.blockedGeneration = null
+      if (changed) this.cancelHistoryRequest()
 
       const activities = this.view.activities.filter(({ intent }) => intent.generation === snapshot.generation)
       const discarded = activities.length !== this.view.activities.length
       if (discarded) this.save(activities)
       this.update({
         snapshot, receivedAt: performance.now(), sync: 'online', writesReady: this.storageReadable, activities,
+        ...(changed ? { history: newestHistory } : {}),
         ...(changed || discarded ? { feedback: { kind: 'warning', text: '检测到集群数据已重建。旧操作不会重放，请重新确认。' } } : {}),
       })
       for (const activity of activities) {
@@ -191,6 +242,44 @@ export class Dashboard {
         polling.readAgain = false
         void this.refresh(polling)
       }
+    }
+  }
+
+  private cancelHistoryRequest() {
+    this.historyRequest?.abort()
+    this.historyRequest = null
+  }
+
+  private blockGeneration(polling: Polling, generation: string): Partial<View> {
+    polling.blockedGeneration = generation
+    this.cancelHistoryRequest()
+    return { history: { ...newestHistory, status: 'invalidated' }, sync: 'stale', writesReady: false }
+  }
+
+  private async loadHistory(polling: Polling, generation: string, cursors: string[]) {
+    const controller = new AbortController()
+    this.historyRequest = controller
+    const visible = this.view.history
+    this.update({ history: { ...visible, status: 'loading' } })
+    const isCurrent = () => this.polling === polling && this.historyRequest === controller
+    const query = new URLSearchParams({ before: cursors[cursors.length - 1]!, generation })
+    try {
+      const response = await fetch(`${API}/history?${query}`, { signal: requestSignal(polling, controller.signal), cache: 'no-store' })
+      if (!isCurrent()) return
+      if (response.status === 409) {
+        this.update(this.blockGeneration(polling, generation))
+        this.invalidateSnapshot(polling)
+        return
+      }
+      if (!response.ok) throw new Error(`history ${response.status}`)
+      const page: HistoryResponse = await response.json()
+      if (!isCurrent()) return
+      if (page.generation !== generation) throw new Error('history generation does not match request')
+      this.update({ history: { cursors, page, status: 'idle' } })
+    } catch {
+      if (isCurrent()) this.update({ history: { ...visible, status: 'error' } })
+    } finally {
+      if (isCurrent()) this.historyRequest = null
     }
   }
 
@@ -269,7 +358,7 @@ export class Dashboard {
   private complete(polling: Polling, intent: Intent, status: number, body: ResultBody) {
     const ok = status >= 200 && status < 300
     const mismatch = body.code === 'GENERATION_MISMATCH'
-    if (mismatch) polling.blockedGeneration = intent.generation
+    const blocked = mismatch ? this.blockGeneration(polling, intent.generation) : null
     if (body.revision) {
       const revision = BigInt(body.revision)
       if (revision > polling.floor) polling.floor = revision
@@ -282,12 +371,15 @@ export class Dashboard {
     this.update({
       activities, feedback: { kind: ok ? 'success' : mismatch ? 'warning' : 'error', text },
       submissionsFinished: this.view.submissionsFinished + Number(ok && intent.command.kind === 'submit'),
-      writesReady: this.view.writesReady && !mismatch && BigInt(this.view.snapshot!.revision) >= polling.floor,
+      writesReady: this.view.writesReady && BigInt(this.view.snapshot!.revision) >= polling.floor,
+      ...blocked,
     })
     this.invalidateSnapshot(polling)
   }
 }
 
-function requestSignal(polling: Polling) {
-  return AbortSignal.any([polling.controller.signal, AbortSignal.timeout(8_000)])
+function requestSignal(polling: Polling, signal?: AbortSignal) {
+  const signals = [polling.controller.signal, AbortSignal.timeout(8_000)]
+  if (signal) signals.push(signal)
+  return AbortSignal.any(signals)
 }

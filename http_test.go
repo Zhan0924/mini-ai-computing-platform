@@ -40,7 +40,9 @@ func (s apiTestStore) operation(ctx context.Context, id string) (Operation, erro
 	return s.operationFn(ctx, id)
 }
 
-func (s apiTestStore) snapshot(ctx context.Context) (any, error) { return s.snapshotFn(ctx) }
+func (s apiTestStore) snapshot(ctx context.Context, _ snapshotQuery) (any, error) {
+	return s.snapshotFn(ctx)
+}
 
 func apiTestPost(path, body string) *http.Request {
 	req := httptest.NewRequest(http.MethodPost, "/api/v1"+path, strings.NewReader(body))
@@ -307,6 +309,24 @@ func TestHTTPSnapshotKeepsStringRevisionAndExplicitEmptyFields(t *testing.T) {
 		if string(fields[key]) != want {
 			t.Errorf("snapshot %s = %s, want %s", key, fields[key], want)
 		}
+	}
+}
+
+func TestHTTPRejectsAmbiguousSnapshotValidators(t *testing.T) {
+	h := newAPIHandler(apiTestStore{})
+	const dashboard = "/snapshot?view=dashboard&"
+	const history = "/history?generation=" + apiTestGeneration + "&before="
+	for _, path := range []string{
+		"/snapshot?view=unknown", dashboard + "generation=" + apiTestGeneration,
+		dashboard + "since=0", dashboard + "generation=wrong&since=1",
+		dashboard + "generation=" + apiTestGeneration + "&since=0&since=1",
+		dashboard + "generation=" + apiTestGeneration + "&since=-1",
+		"/history?before=1", history, history + "0", history + "-1",
+		history + "0.5", history + "1&before=2", history + "9223372036854775808",
+	} {
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, apiPrefix+path, nil))
+		checkAPIError(t, rec, http.StatusBadRequest, "INVALID_QUERY")
 	}
 }
 

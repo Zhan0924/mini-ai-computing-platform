@@ -27,15 +27,31 @@ export interface Node {
   slots: Slot[]
 }
 
-export interface Snapshot {
+interface SnapshotMetadata {
   generation: string
   revision: string
   serverTime: string
+  oldestPendingAt: string | null
+}
+
+export interface HistoryPage {
+  tasks: Task[]
+  nextBefore: string | null
+}
+
+export interface HistoryResponse extends HistoryPage {
+  generation: string
+  revision: string
+}
+
+export interface Snapshot extends SnapshotMetadata {
   policy: string
   nodes: Node[]
   tasks: Task[]
-  oldestPendingAt: string | null
+  history: HistoryPage
 }
+
+export type SnapshotResponse = Snapshot | (SnapshotMetadata & { unchanged: true })
 
 export interface TaskInput {
   name: string
