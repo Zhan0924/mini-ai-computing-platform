@@ -242,29 +242,104 @@ type nodeView struct {
 	Slots []slotView `json:"slots"`
 }
 
-type snapshotView struct {
+const historyPageSize = 20
+
+type snapshotQuery struct {
+	dashboard, history bool
+	generation, since  string
+	before             int64
+}
+
+type historyPage struct {
+	Tasks      []taskView `json:"tasks"`
+	NextBefore *string    `json:"nextBefore"`
+}
+
+type historyView struct {
+	Generation string `json:"generation"`
+	Revision   string `json:"revision"`
+	historyPage
+}
+
+type unchangedView struct {
 	Generation      string     `json:"generation"`
 	Revision        string     `json:"revision"`
 	ServerTime      time.Time  `json:"serverTime"`
-	Policy          string     `json:"policy"`
-	Nodes           []nodeView `json:"nodes"`
-	Tasks           []taskView `json:"tasks"`
 	OldestPendingAt *time.Time `json:"oldestPendingAt"`
+	Unchanged       bool       `json:"unchanged"`
 }
 
-func (s Store) snapshot(ctx context.Context) (any, error) {
+type snapshotView struct {
+	Generation      string       `json:"generation"`
+	Revision        string       `json:"revision"`
+	ServerTime      time.Time    `json:"serverTime"`
+	Policy          string       `json:"policy"`
+	Nodes           []nodeView   `json:"nodes"`
+	Tasks           []taskView   `json:"tasks"`
+	OldestPendingAt *time.Time   `json:"oldestPendingAt"`
+	History         *historyPage `json:"history,omitempty"`
+}
+
+func (s Store) historyPage(ctx context.Context, tx pgx.Tx, before int64) (historyPage, error) {
+	// Distinct statements keep the cursor in the index condition, even with a generic plan.
+	query := `SELECT ` + taskColumns + ` FROM tasks
+		WHERE cluster_id = $1 AND tenant_id = $2 AND finished_at IS NOT NULL`
+	args := []any{s.Cluster, s.Tenant, historyPageSize + 1}
+	if before != 0 {
+		query += ` AND id < $4`
+		args = append(args, before)
+	}
+	rows, err := tx.Query(ctx, query+` ORDER BY id DESC LIMIT $3`, args...)
+	if err != nil {
+		return historyPage{}, err
+	}
+	defer rows.Close()
+	page := historyPage{Tasks: make([]taskView, 0, historyPageSize)}
+	for rows.Next() {
+		if len(page.Tasks) == historyPageSize {
+			page.NextBefore = &page.Tasks[historyPageSize-1].ID
+			break
+		}
+		task, err := scanTask(rows)
+		if err != nil {
+			return historyPage{}, err
+		}
+		page.Tasks = append(page.Tasks, task)
+	}
+	return page, rows.Err()
+}
+
+func (s Store) snapshot(ctx context.Context, query snapshotQuery) (any, error) {
 	tx, err := s.Pool.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.RepeatableRead, AccessMode: pgx.ReadOnly})
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback(ctx)
 	view := snapshotView{Nodes: []nodeView{}, Tasks: []taskView{}}
+	// Pending commands and server time can change without advancing the scheduler revision.
 	if err := tx.QueryRow(ctx, `
-		SELECT generation::text, revision::text, clock_timestamp(), policy FROM cluster WHERE id = $1`,
-		s.Cluster).Scan(&view.Generation, &view.Revision, &view.ServerTime, &view.Policy); err != nil {
+		SELECT generation::text, revision::text, clock_timestamp(), policy,
+		       (SELECT min(created_at) FROM operations
+		        WHERE cluster_id = $1 AND tenant_id = $2 AND state = 'PENDING')
+		FROM cluster WHERE id = $1`, s.Cluster, s.Tenant).Scan(
+		&view.Generation, &view.Revision, &view.ServerTime, &view.Policy, &view.OldestPendingAt); err != nil {
 		return nil, err
 	}
 	view.ServerTime = view.ServerTime.UTC()
+	toUTC(view.OldestPendingAt)
+	if query.history {
+		if query.generation != view.Generation {
+			return nil, errGeneration
+		}
+		page, err := s.historyPage(ctx, tx, query.before)
+		if err != nil {
+			return nil, err
+		}
+		return historyView{view.Generation, view.Revision, page}, tx.Commit(ctx)
+	}
+	if query.dashboard && query.generation == view.Generation && query.since == view.Revision {
+		return unchangedView{view.Generation, view.Revision, view.ServerTime, view.OldestPendingAt, true}, tx.Commit(ctx)
+	}
 	rows, err := tx.Query(ctx, `
 		SELECT n.name, g.slot, own.id::text, a.task_id IS NOT NULL FROM nodes AS n
 		LEFT JOIN gpu_slots AS g ON (g.cluster_id, g.node) = (n.cluster_id, n.name)
@@ -301,7 +376,11 @@ func (s Store) snapshot(ctx context.Context) (any, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = tx.Query(ctx, `SELECT `+taskColumns+` FROM tasks WHERE cluster_id = $1 AND tenant_id = $2 ORDER BY id DESC`, s.Cluster, s.Tenant)
+	taskSQL := `SELECT ` + taskColumns + ` FROM tasks WHERE cluster_id = $1 AND tenant_id = $2`
+	if query.dashboard {
+		taskSQL += ` AND finished_at IS NULL`
+	}
+	rows, err = tx.Query(ctx, taskSQL+` ORDER BY id DESC`, s.Cluster, s.Tenant)
 	if err != nil {
 		return nil, err
 	}
@@ -320,12 +399,13 @@ func (s Store) snapshot(ctx context.Context) (any, error) {
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if err := tx.QueryRow(ctx, `
-		SELECT min(created_at) FROM operations WHERE cluster_id = $1 AND tenant_id = $2 AND state = 'PENDING'`,
-		s.Cluster, s.Tenant).Scan(&view.OldestPendingAt); err != nil {
-		return nil, err
+	if query.dashboard {
+		page, err := s.historyPage(ctx, tx, 0)
+		if err != nil {
+			return nil, err
+		}
+		view.History = &page
 	}
-	toUTC(view.OldestPendingAt)
 	if err := tx.Commit(ctx); err != nil {
 		return nil, err
 	}

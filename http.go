@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -32,16 +33,16 @@ type apiStore interface {
 	accept(ctx context.Context, key, generation, kind string, payload []byte) (Operation, error)
 	capacityForGeneration(ctx context.Context, generation string) (int, error)
 	operation(ctx context.Context, id string) (Operation, error)
-	snapshot(ctx context.Context) (any, error)
+	snapshot(ctx context.Context, query snapshotQuery) (any, error)
 }
 
 func (s Store) handler() http.Handler { return newAPIHandler(s) }
 
 type apiRequest struct {
 	http.ResponseWriter
-	request                               *http.Request
+	request                                *http.Request
 	requestID, action, taskID, operationID string
-	status                                int
+	status                                 int
 }
 
 func (r *apiRequest) WriteHeader(status int) {
@@ -179,14 +180,21 @@ func newAPIHandler(store apiStore) http.Handler {
 		r.json(http.StatusOK, op)
 	})
 
-	route(apiPrefix+"/snapshot", http.MethodGet, "snapshot", func(r *apiRequest) {
-		view, err := store.snapshot(r.request.Context())
+	read := func(r *apiRequest) {
+		query, ok := parseSnapshotQuery(r.request.URL.RawQuery, r.action == "history")
+		if !ok {
+			r.fail(http.StatusBadRequest, "INVALID_QUERY", "Invalid snapshot version or history cursor")
+			return
+		}
+		view, err := store.snapshot(r.request.Context(), query)
 		if err != nil {
 			r.storeError(err, false)
 			return
 		}
 		r.json(http.StatusOK, view)
-	})
+	}
+	route(apiPrefix+"/snapshot", http.MethodGet, "snapshot", read)
+	route(apiPrefix+"/history", http.MethodGet, "history", read)
 	route("/", "", "unknown", func(r *apiRequest) {
 		r.fail(http.StatusNotFound, "NOT_FOUND", "Endpoint not found")
 	})
@@ -210,6 +218,57 @@ func newAPIHandler(store apiStore) http.Handler {
 		slog.Info("api request", "instance", instance, "pid", pid, "requestId", r.requestID, "method", req.Method,
 			"action", r.action, "taskId", r.taskID, "operationId", r.operationID, "status", r.status, "duration", time.Since(started))
 	})
+}
+
+// A revision has meaning only within its generation. Never accept half a validator.
+func parseSnapshotQuery(raw string, history bool) (snapshotQuery, bool) {
+	q := snapshotQuery{history: history}
+	params, err := url.ParseQuery(raw)
+	if err != nil {
+		return q, false
+	}
+	for _, values := range params {
+		if len(values) != 1 || values[0] == "" {
+			return q, false
+		}
+	}
+	if !history {
+		if len(params) == 0 {
+			return q, true
+		}
+		if params.Get("view") != "dashboard" {
+			return q, false
+		}
+		q.dashboard = true
+		params.Del("view")
+		if len(params) == 0 {
+			return q, true
+		}
+	}
+	var ok bool
+	q.generation, ok = apiUUID(params.Get("generation"))
+	if !ok {
+		return q, false
+	}
+	params.Del("generation")
+	if history && len(params) == 0 {
+		return q, true
+	}
+	key := "since"
+	if history {
+		key = "before"
+	}
+	value := params.Get(key)
+	n, err := strconv.ParseInt(value, 10, 64)
+	if len(params) != 1 || err != nil || n < 0 || strconv.FormatInt(n, 10) != value {
+		return q, false
+	}
+	if history {
+		q.before = n
+		return q, n > 0
+	}
+	q.since = value
+	return q, true
 }
 
 func apiUUID(value string) (string, bool) {

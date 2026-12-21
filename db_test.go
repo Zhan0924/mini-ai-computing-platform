@@ -116,7 +116,7 @@ func (d *dbFixture) begin() pgx.Tx {
 
 func (d *dbFixture) snapshot() snapshotView {
 	d.t.Helper()
-	view, err := d.store.snapshot(d.ctx)
+	view, err := d.store.snapshot(d.ctx, snapshotQuery{})
 	dbOK(d.t, err)
 	return view.(snapshotView)
 }
@@ -1084,7 +1084,7 @@ func TestPostgresA11ClusterAndTenantIsolation(t *testing.T) {
 	dbWantTask(t, otherTask, "RUNNING", "node-a", "")
 	dbWantTask(t, remoteTask, "RUNNING", "node-b", "")
 	dbWantSlots(t, d.snapshot(), localTask.ID, 0, 1)
-	view, err := otherCluster.snapshot(d.ctx)
+	view, err := otherCluster.snapshot(d.ctx, snapshotQuery{})
 	dbOK(t, err)
 	dbWantSlots(t, view.(snapshotView), remoteTask.ID, 0, 1)
 	dbCheckSnapshot(t, view.(snapshotView))
@@ -1269,7 +1269,7 @@ func TestPostgresRuntimeRoles(t *testing.T) {
 	if d.result(config, release.ID, http.StatusOK).Policy != "strict-best" {
 		t.Fatal("configuration role failed to activate the policy")
 	}
-	view, err := api.snapshot(d.ctx)
+	view, err := api.snapshot(d.ctx, snapshotQuery{})
 	dbOK(t, err)
 	dbWantSlots(t, view.(snapshotView), task.ID, 0, 1)
 	if _, err := api.operation(d.ctx, release.ID); !errors.Is(err, errMissing) {
