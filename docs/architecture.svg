@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 800" width="1180" height="800" role="img" aria-labelledby="title desc">
+  <title id="title">迷你智算平台 V1.3 · 运行架构</title>
+  <desc id="desc">浏览器向 API 发送读写请求。API 只登记命令和读取视图。独立 Worker 收到通知或定时扫描后，锁定数据库集群行，调用纯 Go 调度内核，并在一个事务内发布任务、槽位归属、版本和回执。离线回放共享算法，不连接数据库。</desc>
+  <defs>
+    <style>
+      text{font-family:Inter,'PingFang SC','Microsoft YaHei','Noto Sans CJK SC',sans-serif;fill:#142a42;font-size:16px}
+      .h{font-size:22px;font-weight:700}.sub{fill:#48617a;font-size:15px}.tag{font-size:14px;font-weight:700;letter-spacing:1px}.blue{fill:#175ac4}.teal{fill:#007468}.purple{fill:#6541a8}.dim{fill:#536984}.label{text-anchor:middle;font-size:14px;font-weight:600}
+      .card{fill:white;stroke:#cedae6;stroke-width:1.5}.rule{stroke:#d5dfe9}.link{fill:none;stroke:#345677;stroke-width:2;marker-end:url(#tip)}
+      .box{fill:#f0f5fa}.mono{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:16px;font-weight:600}
+    </style>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto"><path fill="#345677" d="M0 0L8 4L0 8Z"/></marker>
+  </defs>
+  <rect width="1180" height="800" rx="18" fill="#f5f8fc"/>
+  <text x="32" y="38" class="tag blue">MINI AI COMPUTING PLATFORM　/　V1.3</text>
+  <text x="30" y="81" style="font-size:32px;font-weight:750">GPU 任务调度 · 运行架构</text>
+  <text x="1148" y="49" text-anchor="end" class="sub">单集群 local　 /　 模拟整卡　 /　 PostgreSQL 17</text>
+  <text x="1148" y="78" text-anchor="end" class="sub">实线：请求、查询与写入　 ·　 虚线：异步唤醒</text>
+  <g transform="translate(30 113)">
+    <rect width="280" height="240" rx="14" class="card"/>
+    <text x="20" y="31" class="tag blue">01　浏览器</text><text x="20" y="65" class="h">React 控制台</text>
+    <path d="M20 83H260" class="rule"/>
+    <text x="20" y="115">TaskForm · 提交与终态操作</text>
+    <text x="20" y="148">Dashboard · 每 2 秒同步</text>
+    <text x="20" y="181">sessionStorage · 保存意图</text>
+    <text x="20" y="215" class="sub">资源面板、活动任务、历史翻页</text>
+  </g>
+  <g transform="translate(425 113)">
+    <rect width="295" height="240" rx="14" class="card"/>
+    <text x="20" y="31" class="tag blue">02　PLATFORM API</text><text x="20" y="65" class="h">Go HTTP 服务</text>
+    <path d="M20 83H275" class="rule"/>
+    <text x="20" y="115">静态资源 + /api/v1</text><text x="20" y="148">校验代际、参数与幂等键</text>
+    <text x="20" y="181">短事务受理 · 最多等 750 ms</text>
+    <text x="20" y="215" class="sub">只读快照 · 不写任务或占卡</text>
+  </g>
+  <g transform="translate(425 391)">
+    <rect width="295" height="285" rx="14" class="card"/>
+    <text x="20" y="31" class="tag teal">03　PLATFORM WORKER</text><text x="20" y="65" class="h">独立调度进程 × N</text>
+    <path d="M20 83H275" class="rule"/>
+    <text x="20" y="113">监听通知 + 每秒扫描</text><text x="20" y="145">锁定集群行 · 最多 8 条命令</text>
+    <rect x="16" y="164" width="263" height="63" rx="8" fill="#e5f6f2"/>
+    <text x="28" y="190" class="teal">逐条取时 → 到期 → 执行动作</text>
+    <text x="28" y="215" class="teal">→ 补位 → 固化本条回执</text>
+    <text x="20" y="259" class="sub">整批提交后才对其他连接可见</text>
+  </g>
+  <g transform="translate(30 391)">
+    <rect width="280" height="158" rx="14" class="card"/>
+    <text x="20" y="31" class="tag teal">04　INTERNAL / SCHEDULER</text>
+    <text x="20" y="65" class="h">纯 Go 调度内核</text>
+    <text x="20" y="101">Plan → ValidatePlan</text>
+    <text x="20" y="132" class="sub">只计算放置，不接触数据库</text>
+    <rect y="209" width="280" height="76" rx="14" class="card"/>
+    <text x="20" y="239" class="mono">platform replay</text>
+    <text x="20" y="266" class="sub">离线虚拟时钟 · 同一套算法</text>
+    <path d="M140 209V161" class="link"/><text x="153" y="189" class="sub">复用</text>
+  </g>
+  <g transform="translate(848 113)">
+    <rect width="302" height="563" rx="14" class="card"/>
+    <text x="20" y="31" class="tag purple">05　POSTGRESQL 17</text><text x="20" y="65" class="h">持久化与并发控制</text>
+    <rect x="16" y="86" width="270" height="86" rx="9" fill="#f3effc"/>
+    <text x="30" y="117" class="mono purple">operations</text><text x="30" y="148">待办、幂等键、最终回执</text>
+    <rect x="16" y="185" width="270" height="80" rx="9" class="box"/>
+    <text x="30" y="216" class="mono">cluster</text><text x="30" y="245">行锁、代际、版本、策略</text>
+    <rect x="16" y="278" width="270" height="80" rx="9" class="box"/>
+    <text x="30" y="309" class="mono">tasks</text><text x="30" y="338">队列、运行状态、截止时间</text>
+    <rect x="16" y="371" width="270" height="80" rx="9" class="box"/>
+    <text x="30" y="402" class="mono">allocations</text><text x="30" y="431">每个槽位最多一个任务</text>
+    <rect x="16" y="464" width="270" height="81" rx="9" class="box"/>
+    <text x="30" y="495" class="mono">nodes + gpu_slots</text><text x="30" y="525">node-a × 4　 ·　 node-b × 2</text>
+  </g>
+  <path d="M310 196H422" class="link"/><text x="367" y="184" class="label">同源 HTTP</text>
+  <path d="M425 284H313" class="link"/><text x="367" y="272" class="label">响应 / 202</text>
+  <path d="M720 196H845" class="link"/><text x="784" y="184" class="label">登记命令</text>
+  <path d="M848 284H723" class="link"/><text x="784" y="272" class="label">回执 / 快照</text>
+  <path d="M848 451H723" class="link" stroke-dasharray="6 5"/><text x="784" y="439" class="label">NOTIFY</text>
+  <path d="M720 528H845" class="link"/><text x="784" y="516" class="label">持锁读待办</text>
+  <path d="M720 615H845" class="link"/><text x="784" y="603" class="label">事务写回</text>
+  <path d="M425 445H313" class="link"/><text x="367" y="433" class="label">空槽 / 候选</text>
+  <path d="M310 516H422" class="link"/><text x="367" y="504" class="label">放置计划</text>
+  <rect x="30" y="708" width="1120" height="62" rx="12" fill="#e5ecf5"/>
+  <text x="51" y="745" class="tag dim">COMPOSE 启动顺序</text>
+  <text x="250" y="746">数据库健康　→　migrate 建表与升级　→　Worker 就绪　→　configure 配置策略　→　API 就绪</text>
+</svg>
