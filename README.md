@@ -99,7 +99,7 @@ curl -i "$base/tasks" -H 'Content-Type: application/json' \
 
 ## 开发与验证
 
-[正式验收报告](docs/acceptance-report.md) · [80 项集成测试用例](docs/integration-tests.md) · [首次测试与问题分析](docs/integration-report.md) · [性能基线](docs/performance-report.md) · [V1.2 完整压测与一小时稳定性报告](docs/v1.2-performance-report.md)
+[V1.3 正式验收报告](docs/v1.3-acceptance.md) · [80 项集成测试用例](docs/integration-tests.md) · [首次测试与问题分析](docs/integration-report.md) · [初版验收报告](docs/acceptance-report.md) · [性能基线](docs/performance-report.md) · [V1.2 完整压测与一小时稳定性报告](docs/v1.2-performance-report.md)
 
 **一键集成回归**：在仓库根目录运行 `bash scripts/test-integration.sh`。需要 Bash、Go 1.25+、Node 24+、npm、Python 3、Ruby（读取 YAML）、curl 和带 Compose v2 的 Docker。首次安装 Playwright 浏览器需要网络及系统依赖；可设置 `QA_BROWSER` 指向本机 Chrome 可执行文件。脚本使用独立项目、回环临时端口和一次性 PostgreSQL，退出时清理容器及卷，证据目录见终端 `Evidence:`。Docker 默认地址池耗尽时可指定未使用的私有网段，如 `QA_SUBNET=10.247.230.0/27`。
 
