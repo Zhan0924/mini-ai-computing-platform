@@ -24,14 +24,69 @@ func TestPlacement(t *testing.T) {
 	if !reflect.DeepEqual(nodes, defaultReplayNodes()) || queue[0].ID != 3 {
 		t.Fatal("mutated input")
 	}
-	free := []Node{{"node-a", []int{0, 1, 2, 3}}}
+	free := []Node{{Name: "node-a", Free: []int{0, 1, 2, 3}}}
 	if p := Plan(free, queue[:1], SkipBest); !reflect.DeepEqual(p, []Placement{{3, "node-a", []int{0}}}) {
 		t.Fatal(p)
 	}
 }
 
+func TestNodeMaintenanceRecovery(t *testing.T) {
+	for _, policy := range []string{SkipBest, SkipFirst, StrictBest} {
+		t.Run(policy, func(t *testing.T) {
+			nodes := []Node{
+				{Name: "node-a"}, // All four slots are occupied.
+				{Name: "node-b", Free: []int{0, 1}, Maintenance: true},
+			}
+			jobs := []Job{{ID: 3, GPUs: 1}}
+			during := Plan(nodes, jobs, policy)
+			if err := ValidatePlan(nodes, jobs, during); err != nil {
+				t.Fatal(err)
+			}
+			if !nodes[1].Maintenance || !reflect.DeepEqual(nodes[1].Free, []int{0, 1}) ||
+				jobs[0] != (Job{ID: 3, GPUs: 1}) {
+				t.Fatalf("mutated inputs: nodes=%v jobs=%v", nodes, jobs)
+			}
+
+			nodes[1].Maintenance = false
+			after := Plan(nodes, jobs, policy)
+			if err := ValidatePlan(nodes, jobs, after); err != nil {
+				t.Fatal(err)
+			}
+			want := []Placement{{ID: 3, Node: "node-b", Slots: []int{0}}}
+			if len(during) != 0 || !reflect.DeepEqual(after, want) {
+				t.Fatalf("during maintenance=%v, after recovery=%v, want none then %v", during, after, want)
+			}
+		})
+	}
+}
+
+func TestMaintenanceOnlyExcludesMarkedNodes(t *testing.T) {
+	nodes := defaultReplayNodes()
+	nodes[1].Maintenance = true
+	jobs := []Job{{ID: 3, GPUs: 1}}
+	unsafe := []Placement{{ID: 3, Node: "node-b", Slots: []int{0}}}
+	if ValidatePlan(nodes, jobs, unsafe) == nil {
+		t.Fatal("accepted placement on a node under maintenance")
+	}
+	want := []Placement{{ID: 3, Node: "node-a", Slots: []int{0}}}
+	if got := Plan(nodes, jobs, SkipBest); !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %v, want %v", got, want)
+	}
+	if err := ValidatePlan(nodes, jobs, want); err != nil {
+		t.Fatal(err)
+	}
+	nodes[0].Maintenance = true
+	if got := Plan(nodes, jobs, SkipBest); len(got) != 0 {
+		t.Fatalf("placed jobs with all nodes under maintenance: %v", got)
+	}
+}
+
 func TestIrregularTopology(t *testing.T) {
-	nodes := []Node{{"z", []int{8, 3, 4}}, {"a", []int{6, 2, 1}}, {"big", []int{0, 1, 2, 3, 4, 5, 6, 7}}}
+	nodes := []Node{
+		{Name: "z", Free: []int{8, 3, 4}},
+		{Name: "a", Free: []int{6, 2, 1}},
+		{Name: "big", Free: []int{0, 1, 2, 3, 4, 5, 6, 7}},
+	}
 	jobs := []Job{{1, 2}, {2, 8}, {3, 4}, {4, 2}}
 	got := Plan(nodes, jobs, SkipBest)
 	want := []Placement{{1, "a", []int{1, 2}}, {2, "big", []int{0, 1, 2, 3, 4, 5, 6, 7}}, {4, "z", []int{3, 4}}}
@@ -117,7 +172,7 @@ func TestWindowBoundary(t *testing.T) {
 			t.Fatal(input)
 		}
 	}
-	w := workload{nodes: []Node{{"a", []int{0}}}, arrivals: []arrival{{0, 1, 1, 5}, {1, 2, 1, 3}, {5, 3, 1, 2}}, horizon: 5}
+	w := workload{nodes: []Node{{Name: "a", Free: []int{0}}}, arrivals: []arrival{{0, 1, 1, 5}, {1, 2, 1, 3}, {5, 3, 1, 2}}, horizon: 5}
 	r, err := simulate(w, SkipBest)
 	if err != nil {
 		t.Fatal(err)
