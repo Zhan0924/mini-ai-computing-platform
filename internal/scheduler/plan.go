@@ -15,8 +15,9 @@ const (
 )
 
 type Node struct {
-	Name string
-	Free []int
+	Name        string
+	Free        []int
+	Maintenance bool // Blocks new placements even when slots are free.
 }
 
 type Job struct {
@@ -78,7 +79,7 @@ func plan(nodes []Node, jobs []Job, rules policyRules) []Placement {
 	}
 	var available []availableNode
 	for _, node := range nodes {
-		if len(node.Free) > 0 {
+		if !node.Maintenance && len(node.Free) > 0 {
 			available = append(available, availableNode{Node: node})
 		}
 	}
@@ -188,6 +189,9 @@ func ValidatePlan(nodes []Node, jobs []Job, plan []Placement) error {
 
 	for _, node := range nodes {
 		if slots, exists := slotsToPlace[node.Name]; exists {
+			if node.Maintenance {
+				return fmt.Errorf("node %q is under maintenance", node.Name)
+			}
 			for _, slot := range node.Free {
 				delete(slots, slot)
 				if len(slots) == 0 {
